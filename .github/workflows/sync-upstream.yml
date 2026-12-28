@@ -159,10 +159,34 @@ jobs:
             # staging the worktree would record one side as resolved.
             while IFS= read -r path; do
               [ -z "${path}" ] && continue
-              if [ ! -f "${path}" ] || ! grep -q '^<<<<<<< ' "${path}"; then
-                echo "::error title=Unmarked conflict::${path} conflicted without conflict markers. Resolve it by hand."
-                exit 1
+              if [ -f "${path}" ] && grep -q '^<<<<<<< ' "${path}"; then
+                continue
               fi
+              # Modify/delete leaves one side in the tree and no markers.
+              # Write both sides into the file so git add cannot pick one.
+              if [ -f "${path}" ]; then
+                {
+                  echo "<<<<<<< fork"
+                  cat "${path}"
+                  echo "======="
+                  echo "deleted on the other side"
+                  echo ">>>>>>> upstream"
+                } > "${path}.sync-conflict"
+                mv "${path}.sync-conflict" "${path}"
+                continue
+              fi
+              if git cat-file -e "upstream/${UPSTREAM_BRANCH}:${path}" 2>/dev/null; then
+                {
+                  echo "<<<<<<< fork"
+                  echo "deleted on the fork"
+                  echo "======="
+                  git show "upstream/${UPSTREAM_BRANCH}:${path}"
+                  echo ">>>>>>> upstream"
+                } > "${path}"
+                continue
+              fi
+              echo "::error title=Unmarked conflict::${path} conflicted without conflict markers. Resolve it by hand."
+              exit 1
             done < <(git diff --name-only --diff-filter=U)
             git add -A
             git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)" || \
