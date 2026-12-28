@@ -513,7 +513,10 @@ jobs:
           EOF
           )
           ISSUE_BODY=$(printf '%s\n' "${ISSUE_BODY}" | sed -E 's/^[[:space:]]{2}//')
-          ISSUE=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number" | head -n 1)
+          # Collect every page before taking one match. Piping gh into head
+          # closes the pipe early, and the default Actions shell uses pipefail.
+          ISSUE_MATCHES=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number")
+          ISSUE=${ISSUE_MATCHES%%$'\n'*}
           set +e
           if [ -n "${ISSUE}" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" >/dev/null
