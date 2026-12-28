@@ -47,6 +47,7 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 concurrency:
   group: sync-upstream
@@ -388,22 +389,39 @@ jobs:
             exit 0
           fi
 
-          # Branch is already on the remote; don't fail the whole sync when
-          # this fork's tokens cannot mutate pull requests.
+          # Actions cannot open pull requests on this fork. Keep one issue as
+          # the standing signal, and leave the run green.
+          ISSUE_TITLE="Upstream sync blocked"
+          ISSUE_BODY=$(cat <<EOF
+          Sync of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) needs attention.
+
+          - Behind upstream: ${BEHIND} commit(s)
+          - Ahead of upstream: ${AHEAD} commit(s)
+          - Merge clean: ${CLEAN}
+          - Branch: \`${SYNC_BRANCH}\`
+
+          Pull request create/update failed:
+          \`\`\`
+          ${RESP}
+          \`\`\`
+
+          Resolve \`${SYNC_BRANCH}\` and merge it into \`${DEFAULT_BRANCH}\`.
+          EOF
+          )
+          ISSUE_BODY=$(printf '%s\n' "${ISSUE_BODY}" | sed -E 's/^[[:space:]]{2}//')
+          ISSUE=$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number" | head -n 1)
+          if [ -n "${ISSUE}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" >/dev/null
+            echo "Updated issue #${ISSUE}."
+          else
+            ISSUE_URL=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" --jq .html_url)
+            echo "Opened ${ISSUE_URL}."
+          fi
           {
-            echo "## Sync branch pushed; PR create/update blocked"
+            echo "## Sync branch pushed; pull request blocked, issue updated"
             echo ""
-            echo "\`origin/${SYNC_BRANCH}\` was updated, but opening/editing the"
-            echo "sync PR failed with this token:"
-            echo ""
-            echo '```'
-            printf '%s\n' "${RESP}"
-            echo '```'
-            echo ""
-            echo "Open or refresh the PR manually, or re-run with"
-            echo "\`mode=push_to_main\` (the scheduled path) to land on \`${DEFAULT_BRANCH}\`."
+            echo "\`origin/${SYNC_BRANCH}\` was updated. GitHub Actions could not open the pull request, so the workflow updated one issue instead."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning title=PR create/update blocked::Sync branch pushed, but PR mutation failed. Use mode=push_to_main or open the PR manually."
           exit 0
 
       - name: Report the conflict pull request
