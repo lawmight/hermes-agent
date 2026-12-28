@@ -3,6 +3,7 @@ export interface SessionMutationSnapshot {
   exists: boolean
   runtime_revision: number
   runtime_generation: number | null
+  project_id?: string | null
 }
 
 export interface SessionMutationIdentity {
@@ -18,6 +19,12 @@ export interface SessionMutationIdentity {
  * an acknowledged write retires that session's other retained identities (their revision is
  * superseded, so replaying them could only conflict or return a stale receipt).
  */
+/** True when the backend definitively rejected a session mutation (nothing was written). Any other
+ *  failure, such as a timeout or a lost reply, may have come after the write committed. */
+export function isDefinitiveSessionMutationRejection(error: unknown): boolean {
+  return /revision_conflict|stale_generation|permission_denied|profile_mismatch|invalid_params|invalid_project|admission_conflict|session_busy|retained_receipts|runtime_coordination_required|unknown_execution|not_found|mutation_identity_required/.test(String(error))
+}
+
 export function createSessionMutationClient() {
   const pending = new Map<string, Promise<SessionMutationIdentity>>()
 
@@ -27,9 +34,15 @@ export function createSessionMutationClient() {
     if (!prepared) {
       prepared = read().then(snapshot => {
         if (typeof snapshot?.exists !== 'boolean' || !Number.isSafeInteger(snapshot.runtime_revision)
-          || snapshot.runtime_revision < 0 || (!importing && !snapshot.exists)
+          || snapshot.runtime_revision < 0
           || (snapshot.exists && (!Number.isSafeInteger(snapshot.runtime_generation) || snapshot.runtime_generation! < 0))) {
           throw new Error('Session mutation snapshot unavailable; refresh before trying again')
+        }
+        if (!importing && !snapshot.exists) {
+          // The owner says the session is not there: the verdict a refusal frame carries, so a
+          // background writer can stop instead of re-reading the snapshot forever (#155582).
+          throw Object.assign(new Error('Session mutation snapshot unavailable; refresh before trying again'),
+            { data: { reason: 'not_found' } })
         }
         return { request_id: randomUuid(), expected_revision: snapshot.runtime_revision,
           ...(snapshot.exists ? { expected_generation: snapshot.runtime_generation! } : {}) }
@@ -46,7 +59,7 @@ export function createSessionMutationClient() {
     } catch (error) {
       // These responses definitively rejected the write. Show the conflict;
       // only a later explicit user action may read a new precondition.
-      if (/revision_conflict|stale_generation|permission_denied|profile_mismatch|invalid_params|admission_conflict|session_busy|retained_receipts|runtime_coordination_required|unknown_execution|not_found|mutation_identity_required/.test(String(error))) {
+      if (isDefinitiveSessionMutationRejection(error)) {
         pending.delete(key)
       }
       throw error
