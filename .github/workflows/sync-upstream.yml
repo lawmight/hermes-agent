@@ -132,6 +132,11 @@ jobs:
               echo "kept=true" >> "$GITHUB_OUTPUT"
               echo "clean=false" >> "$GITHUB_OUTPUT"
               echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
+              if git grep -q '^<<<<<<< ' "origin/${SYNC_BRANCH}"; then
+                echo "resolved=false" >> "$GITHUB_OUTPUT"
+              else
+                echo "resolved=true" >> "$GITHUB_OUTPUT"
+              fi
               echo "Keeping ${SYNC_BRANCH}; it has commits that are not from the sync bot."
               exit 0
             fi
@@ -165,24 +170,34 @@ jobs:
               # Modify/delete leaves one side in the tree and no markers.
               # Write both sides into the file so git add cannot pick one.
               if [ -f "${path}" ]; then
+                tmp=$(mktemp)
                 {
                   echo "<<<<<<< fork"
                   cat "${path}"
+                  # A missing trailing newline would glue the separator to the last line.
+                  if [ -s "${path}" ] && [ "$(tail -c 1 "${path}" | wc -l)" -eq 0 ]; then
+                    echo
+                  fi
                   echo "======="
                   echo "deleted on the other side"
                   echo ">>>>>>> upstream"
-                } > "${path}.sync-conflict"
-                mv "${path}.sync-conflict" "${path}"
+                } > "${tmp}"
+                mv "${tmp}" "${path}"
                 continue
               fi
               if git cat-file -e "upstream/${UPSTREAM_BRANCH}:${path}" 2>/dev/null; then
+                tmp=$(mktemp)
                 {
                   echo "<<<<<<< fork"
                   echo "deleted on the fork"
                   echo "======="
                   git show "upstream/${UPSTREAM_BRANCH}:${path}"
-                  echo ">>>>>>> upstream"
-                } > "${path}"
+                } > "${tmp}"
+                if [ -s "${tmp}" ] && [ "$(tail -c 1 "${tmp}" | wc -l)" -eq 0 ]; then
+                  echo >> "${tmp}"
+                fi
+                echo ">>>>>>> upstream" >> "${tmp}"
+                mv "${tmp}" "${path}"
                 continue
               fi
               echo "::error title=Unmarked conflict::${path} conflicted without conflict markers. Resolve it by hand."
@@ -366,6 +381,7 @@ jobs:
           UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
           DEFAULT_BRANCH: ${{ steps.drift.outputs.default_branch }}
           CLEAN: ${{ steps.merge.outputs.clean }}
+          RESOLVED: ${{ steps.merge.outputs.resolved }}
           # Fine-grained sync PATs often lack pull-requests write and can
           # return empty `gh pr list` results (exit 0). Use the workflow
           # GITHUB_TOKEN for all PR list/create/edit operations.
@@ -387,6 +403,21 @@ jobs:
           Fork-local commits are preserved (merge, not reset).
 
           Merge this PR to update \`${DEFAULT_BRANCH}\`.
+          EOF
+          )
+          elif [ "${RESOLVED}" = "true" ]; then
+            BODY=$(cat <<EOF
+          ## Upstream sync — resolution is on this branch
+
+          A maintainer resolved the conflict on [\`${SYNC_BRANCH}\`](https://github.com/${GITHUB_REPOSITORY}/tree/${SYNC_BRANCH}).
+
+          | | |
+          |---|---|
+          | Behind upstream | ${BEHIND} commit(s) |
+          | Ahead of upstream (fork-only) | ${AHEAD} commit(s) |
+          | Merge | resolution kept |
+
+          Merge this pull request to update \`${DEFAULT_BRANCH}\`. The next sync keeps this branch while those resolution commits remain.
           EOF
           )
           else
@@ -524,7 +555,14 @@ jobs:
             echo "The scheduled run stays green while that pull request is open."
             echo "Resolve the markers on \`${SYNC_BRANCH}\`, then merge the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
+          set +e
           OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${{ steps.drift.outputs.default_branch }}&state=open" --jq '.[0].html_url // empty')
+          lookup_status=$?
+          set -e
+          if [ "${lookup_status}" -ne 0 ]; then
+            echo "::warning title=Conflict pull request check failed::The sync branch may have an open pull request, but GitHub could not be queried."
+            exit 0
+          fi
           if [ -z "${OPEN_PR}" ]; then
             echo "::warning title=Conflict pull request missing::The sync branch was kept or pushed, but no open pull request targets the default branch."
             exit 0
