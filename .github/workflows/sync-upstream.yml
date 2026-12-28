@@ -389,8 +389,22 @@ jobs:
             exit 0
           fi
 
-          # Actions cannot open pull requests on this fork. Keep one issue as
-          # the standing signal, and leave the run green.
+          # A create can succeed and still leave gh with a non-zero status.
+          # If the pull request is open, the conflict signal is already there.
+          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&state=open" --jq '.[0].html_url // empty')
+          if [ -n "${OPEN_PR}" ]; then
+            echo "Conflict pull request is open: ${OPEN_PR}"
+            exit 0
+          fi
+
+          # Issues are disabled on this fork. Do not fail the run when the
+          # pull request call failed and issues cannot be opened either.
+          if [ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues)" != "true" ]; then
+            echo "::warning title=Conflict pull request not opened::${SYNC_BRANCH} was pushed, but the pull request call failed and issues are disabled."
+            printf '%s\n' "${RESP}"
+            exit 0
+          fi
+
           ISSUE_TITLE="Upstream sync blocked"
           ISSUE_BODY=$(cat <<EOF
           Sync of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) needs attention.
