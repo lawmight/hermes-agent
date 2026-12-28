@@ -126,7 +126,7 @@ jobs:
             EXTRA=$(git rev-list "origin/${SYNC_BRANCH}" --not "origin/${DEFAULT_BRANCH}" "upstream/${UPSTREAM_BRANCH}")
             HUMAN=""
             if [ -n "${EXTRA}" ]; then
-              HUMAN=$(git log --format='%an' ${EXTRA} | grep -vx 'github-actions[bot]' || true)
+              HUMAN=$(git log --no-walk --format='%an' ${EXTRA} | grep -vx 'github-actions[bot]' || true)
             fi
             if [ -n "${HUMAN}" ]; then
               echo "kept=true" >> "$GITHUB_OUTPUT"
