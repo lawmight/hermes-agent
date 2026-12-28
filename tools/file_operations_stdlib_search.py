@@ -1,7 +1,7 @@
 """Host-filesystem search when rg, grep, and find are unavailable.
 
-LocalEnvironment only. Remote sandboxes do not share the agent process
-filesystem, so callers must resolve a host path before using these helpers.
+Callers must resolve a host path first. Remote sandboxes do not share the
+agent process filesystem.
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ import re
 from pathlib import Path
 from typing import Iterator, Optional
 
-from tools.binary_extensions import BINARY_EXTENSIONS
-from tools.file_operations_common import SearchMatch, SearchResult
+from tools.builtin.files.binary import BINARY_EXTENSIONS
+from tools.builtin.files.models import SearchMatch, SearchResult
 
 _STDLIB_SEARCH_MAX_FILE_BYTES = 256 * 1024
 _STDLIB_SEARCH_MAX_FILES_SCANNED = 80_000

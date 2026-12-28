@@ -9,27 +9,27 @@ from unittest.mock import patch
 
 import pytest
 
-from tools.file_operations import (
-    ExecuteResult,
-    ShellFileOperations,
+from terminal_backends.local import LocalEnvironment
+from tools.builtin.files.models import ExecuteResult
+from tools.builtin.files.operations import ShellFileOperations
+from tools.file_operations_stdlib_search import (
     stdlib_search_content,
     stdlib_search_files,
     _search_tool_rg_grep_exits_ok,
 )
-from tools.environments.local import LocalEnvironment
 
 
 def _ops_no_rg_grep_find(tmp_path: Path) -> ShellFileOperations:
     env = LocalEnvironment(cwd=str(tmp_path))
     ops = ShellFileOperations(env)
-    real_has = ops._has_command
+    real_has = ops.shell.has_command
 
-    def _has(cmd: str) -> bool:
+    def _has(cmd: str, cwd: str | None = None) -> bool:
         if cmd in ("rg", "grep", "find"):
             return False
-        return real_has(cmd)
+        return real_has(cmd, cwd=cwd)
 
-    ops._has_command = _has  # type: ignore[method-assign]
+    ops.shell.has_command = _has  # type: ignore[method-assign]
     return ops
 
 
@@ -144,16 +144,16 @@ class TestRuntimeRgFailureFallsBackToStdlib:
         (tmp_path / "a.py").write_text("unique_rg_126_content\n")
         env = LocalEnvironment(cwd=str(tmp_path))
         ops = ShellFileOperations(env)
-        real_exec = ops._exec
+        real_run = ops.shell.run
 
-        def fake_exec(cmd: str, **kwargs):
+        def fake_run(cmd: str, **kwargs):
             if "command -v" in cmd:
-                return real_exec(cmd, **kwargs)
+                return real_run(cmd, **kwargs)
             if "set -o pipefail" in cmd and " rg " in cmd and "|" in cmd and "head" in cmd:
                 return ExecuteResult(stdout="", exit_code=126)
-            return real_exec(cmd, **kwargs)
+            return real_run(cmd, **kwargs)
 
-        ops._exec = fake_exec  # type: ignore[method-assign]
+        ops.shell.run = fake_run  # type: ignore[method-assign]
         r = ops.search("unique_rg_126", path=str(tmp_path), target="content")
         assert r.error is None
         assert r.total_count == 1
@@ -164,16 +164,16 @@ class TestRuntimeRgFailureFallsBackToStdlib:
         (tmp_path / "y.py").write_text("#\n")
         env = LocalEnvironment(cwd=str(tmp_path))
         ops = ShellFileOperations(env)
-        real_exec = ops._exec
+        real_run = ops.shell.run
 
-        def fake_exec(cmd: str, **kwargs):
+        def fake_run(cmd: str, **kwargs):
             if "command -v" in cmd:
-                return real_exec(cmd, **kwargs)
+                return real_run(cmd, **kwargs)
             if "set -o pipefail" in cmd and "rg --files" in cmd:
                 return ExecuteResult(stdout="", exit_code=126)
-            return real_exec(cmd, **kwargs)
+            return real_run(cmd, **kwargs)
 
-        ops._exec = fake_exec  # type: ignore[method-assign]
+        ops.shell.run = fake_run  # type: ignore[method-assign]
         r = ops.search("*.py", path=str(tmp_path), target="files")
         assert r.error is None
         assert r.files
@@ -203,12 +203,12 @@ class TestNonLocalStillRequiresTools:
 
         ops = ShellFileOperations(mock_env)
 
-        def _has(cmd: str) -> bool:
+        def _has(cmd: str, cwd: str | None = None) -> bool:
             if cmd in ("rg", "grep"):
                 return False
             return True
 
-        with patch.object(ops, "_has_command", side_effect=_has):
+        with patch.object(ops.shell, "has_command", side_effect=_has):
             r = ops.search("x", path="/workspace", target="content")
         assert r.error is not None
         assert "ripgrep" in r.error.lower() or "grep" in r.error.lower()
