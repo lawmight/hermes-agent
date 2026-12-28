@@ -121,7 +121,13 @@ jobs:
           # A maintainer may already have pushed a resolution to the open
           # conflict branch. Rebuilding from the default branch would erase it.
           if git rev-parse --verify --quiet "origin/${SYNC_BRANCH}" >/dev/null; then
-            HUMAN=$(git log --format='%an' "origin/${DEFAULT_BRANCH}..origin/${SYNC_BRANCH}" | grep -vx 'github-actions[bot]' || true)
+            # Upstream commits on the sync branch keep their original authors.
+            # Only commits that are on neither main nor upstream are resolution work.
+            EXTRA=$(git rev-list "origin/${SYNC_BRANCH}" --not "origin/${DEFAULT_BRANCH}" "upstream/${UPSTREAM_BRANCH}")
+            HUMAN=""
+            if [ -n "${EXTRA}" ]; then
+              HUMAN=$(git log --format='%an' ${EXTRA} | grep -vx 'github-actions[bot]' || true)
+            fi
             if [ -n "${HUMAN}" ]; then
               echo "kept=true" >> "$GITHUB_OUTPUT"
               echo "clean=false" >> "$GITHUB_OUTPUT"
