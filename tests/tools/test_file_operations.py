@@ -1,3 +1,4 @@
+<<<<<<< fork
 """Tests for tools/file_operations.py — deny list, result dataclasses, helpers."""
 
 import base64
@@ -929,3 +930,6 @@ class TestEscapeNativeToolArg:
         assert node_cmds, f"no node command captured in: {commands}"
         assert "'C:/Users/alice/app/main.js'" in node_cmds[0]
         assert "/c/Users" not in node_cmds[0]
+=======
+deleted on the other side
+>>>>>>> upstream

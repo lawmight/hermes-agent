@@ -1,3 +1,4 @@
+<<<<<<< fork
 """Live integration tests for file operations and terminal tools.
 
 These tests run REAL commands through the LocalEnvironment -- no mocks.
@@ -348,3 +349,6 @@ class TestExpandPath:
             assert "~" not in result
 
 # ── Terminal output cleanliness ──────────────────────────────────────────
+=======
+deleted on the other side
+>>>>>>> upstream
