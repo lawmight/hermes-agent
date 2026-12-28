@@ -6,6 +6,7 @@
 # Landing strategy:
 #   - schedule (+ clean merge): push directly to the default branch
 #     (set-and-forget; keeps the fork current)
+#   - conflict: open or update one pull request and leave the run green
 #   - workflow_dispatch mode=pull_request: open/update a sync PR
 #   - workflow_dispatch mode=push_to_main: push directly when clean
 #
@@ -39,7 +40,7 @@ on:
           - pull_request
         default: push_to_main
       force_pr_on_conflict:
-        description: "Open a conflict-marker PR when merge fails (for manual resolution)"
+        description: "Kept for existing dispatch callers. A conflict always opens or updates one pull request."
         type: boolean
         default: false
 
@@ -129,17 +130,14 @@ jobs:
           else
             echo "clean=false" >> "$GITHUB_OUTPUT"
             echo "Merge has conflicts."
-            if [ "${{ github.event_name == 'workflow_dispatch' && inputs.force_pr_on_conflict }}" = "true" ]; then
-              # Leave conflict markers in the working tree and commit so a human
-              # can resolve them in the PR UI / locally.
-              git add -A
-              git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts — needs manual resolution)" || \
-                git commit -am "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts — needs manual resolution)"
-              echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
-            else
-              git merge --abort
-              echo "conflict_pr=false" >> "$GITHUB_OUTPUT"
-            fi
+            # Leave conflict markers in the working tree and commit so a human
+            # can resolve them in the PR UI / locally. One open PR is the signal;
+            # the scheduled run stays green so a standing conflict does not mail
+            # on every fire.
+            git add -A
+            git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)" || \
+              git commit -am "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)"
+            echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Warn when sync token missing and workflows changed
@@ -408,33 +406,23 @@ jobs:
           echo "::warning title=PR create/update blocked::Sync branch pushed, but PR mutation failed. Use mode=push_to_main or open the PR manually."
           exit 0
 
-      - name: Fail clearly when merge conflicts (no conflict PR)
+      - name: Report the conflict pull request
         if: >
           steps.drift.outputs.behind != '0'
           && steps.merge.outputs.clean == 'false'
-          && steps.merge.outputs.conflict_pr != 'true'
+          && steps.merge.outputs.conflict_pr == 'true'
         env:
           BEHIND: ${{ steps.drift.outputs.behind }}
           UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
-          DEFAULT_BRANCH: ${{ steps.drift.outputs.default_branch }}
         run: |
           {
-            echo "## Upstream sync blocked by merge conflicts"
+            echo "## Upstream sync opened a conflict pull request"
             echo ""
             echo "- Behind upstream: **${BEHIND}** commit(s)"
             echo "- Upstream tip: \`${UPSTREAM_SHA}\`"
-            echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/${UPSTREAM_BRANCH}"
+            echo "- Branch: \`${SYNC_BRANCH}\`"
             echo ""
-            echo "Resolve locally:"
-            echo ""
-            echo '```bash'
-            echo "git fetch https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
-            echo "git checkout ${DEFAULT_BRANCH}"
-            echo "git merge upstream/${UPSTREAM_BRANCH}"
-            echo "# fix conflicts, commit, push"
-            echo '```'
-            echo ""
-            echo "Or re-run **Sync upstream** with \`force_pr_on_conflict=true\` to open a WIP PR containing conflict markers."
+            echo "The scheduled run stays green while that pull request is open."
+            echo "Resolve the markers on \`${SYNC_BRANCH}\`, then merge the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error title=Upstream sync conflicts::Fork is ${BEHIND} commit(s) behind upstream/${UPSTREAM_BRANCH} (${UPSTREAM_SHA}) and the merge has conflicts. See the job summary for resolve steps."
-          exit 1
+          echo "Conflict pull request is the standing signal for this sync."
