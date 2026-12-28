@@ -92,6 +92,9 @@ jobs:
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
             git fetch --no-tags origin "${{ github.event.repository.default_branch }}"
           git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
+            git fetch --no-tags origin "${SYNC_BRANCH}" || true
 
       - name: Measure drift
         id: drift
@@ -115,6 +118,18 @@ jobs:
         if: steps.drift.outputs.behind != '0'
         run: |
           DEFAULT_BRANCH="${{ steps.drift.outputs.default_branch }}"
+          # A maintainer may already have pushed a resolution to the open
+          # conflict branch. Rebuilding from the default branch would erase it.
+          if git rev-parse --verify --quiet "origin/${SYNC_BRANCH}" >/dev/null; then
+            HUMAN=$(git log --format='%an' "origin/${DEFAULT_BRANCH}..origin/${SYNC_BRANCH}" | grep -vx 'github-actions[bot]' || true)
+            if [ -n "${HUMAN}" ]; then
+              echo "kept=true" >> "$GITHUB_OUTPUT"
+              echo "clean=false" >> "$GITHUB_OUTPUT"
+              echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
+              echo "Keeping ${SYNC_BRANCH}; it has commits that are not from the sync bot."
+              exit 0
+            fi
+          fi
           git checkout -B "${SYNC_BRANCH}" "origin/${DEFAULT_BRANCH}"
 
           set +e
@@ -134,7 +149,15 @@ jobs:
             # Leave conflict markers in the working tree and commit so a human
             # can resolve them in the PR UI / locally. One open PR is the signal;
             # the scheduled run stays green so a standing conflict does not mail
-            # on every fire.
+            # on every fire. Binary and modify/delete conflicts have no markers;
+            # staging the worktree would record one side as resolved.
+            while IFS= read -r path; do
+              [ -z "${path}" ] && continue
+              if [ ! -f "${path}" ] || ! grep -q '^<<<<<<< ' "${path}"; then
+                echo "::error title=Unmarked conflict::${path} conflicted without conflict markers. Resolve it by hand."
+                exit 1
+              fi
+            done < <(git diff --name-only --diff-filter=U)
             git add -A
             git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)" || \
               git commit -am "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)"
@@ -164,7 +187,7 @@ jobs:
 
       - name: Push sync branch
         id: push
-        if: steps.drift.outputs.behind != '0' && (steps.merge.outputs.clean == 'true' || steps.merge.outputs.conflict_pr == 'true')
+        if: steps.drift.outputs.behind != '0' && steps.merge.outputs.kept != 'true' && (steps.merge.outputs.clean == 'true' || steps.merge.outputs.conflict_pr == 'true')
         env:
           SYNC_PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -273,6 +296,11 @@ jobs:
           if [ "${PUSH_STATUS}" -eq 0 ]; then
             echo "pushed_main=true" >> "$GITHUB_OUTPUT"
             echo "Pushed clean upstream merge directly to origin/${DEFAULT_BRANCH}."
+            STALE=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].number // empty')
+            if [ -n "${STALE}" ]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${STALE}" -f state=closed >/dev/null
+              echo "Closed stale conflict pull request #${STALE}."
+            fi
             {
               echo "## Upstream sync landed on \`${DEFAULT_BRANCH}\`"
               echo ""
@@ -296,7 +324,7 @@ jobs:
         id: pr
         if: >
           steps.drift.outputs.behind != '0'
-          && steps.push.outputs.pushed == 'true'
+          && (steps.push.outputs.pushed == 'true' || steps.merge.outputs.kept == 'true')
           && steps.push_main.outcome != 'success'
           && (
             (github.event_name == 'workflow_dispatch' && inputs.mode == 'pull_request')
@@ -362,7 +390,7 @@ jobs:
 
           # Prefer REST over gh's GraphQL helpers — some fork/token combos
           # can list pulls but still 403 on updatePullRequest/createPullRequest.
-          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&state=open" --jq '.[0].number // empty')
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].number // empty')
 
           set +e
           if [ -n "${EXISTING}" ]; then
@@ -391,7 +419,7 @@ jobs:
 
           # A create can succeed and still leave gh with a non-zero status.
           # If the pull request is open, the conflict signal is already there.
-          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&state=open" --jq '.[0].html_url // empty')
+          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].html_url // empty')
           if [ -n "${OPEN_PR}" ]; then
             echo "Conflict pull request is open: ${OPEN_PR}"
             exit 0
@@ -399,7 +427,8 @@ jobs:
 
           # Issues are disabled on this fork. Do not fail the run when the
           # pull request call failed and issues cannot be opened either.
-          if [ "$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues)" != "true" ]; then
+          REPO_HAS_ISSUES=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues) || REPO_HAS_ISSUES="unknown"
+          if [ "${REPO_HAS_ISSUES}" = "false" ]; then
             echo "::warning title=Conflict pull request not opened::${SYNC_BRANCH} was pushed, but the pull request call failed and issues are disabled."
             printf '%s\n' "${RESP}"
             exit 0
@@ -423,13 +452,21 @@ jobs:
           EOF
           )
           ISSUE_BODY=$(printf '%s\n' "${ISSUE_BODY}" | sed -E 's/^[[:space:]]{2}//')
-          ISSUE=$(gh api "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number" | head -n 1)
+          ISSUE=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number" | head -n 1)
+          set +e
           if [ -n "${ISSUE}" ]; then
             gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" >/dev/null
+            ISSUE_STATUS=$?
             echo "Updated issue #${ISSUE}."
           else
             ISSUE_URL=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" --jq .html_url)
+            ISSUE_STATUS=$?
             echo "Opened ${ISSUE_URL}."
+          fi
+          set -e
+          if [ "${ISSUE_STATUS}" -ne 0 ]; then
+            echo "::warning title=Conflict issue not updated::The pull request call failed and the issue fallback also failed."
+            exit 0
           fi
           {
             echo "## Sync branch pushed; pull request blocked, issue updated"
@@ -457,4 +494,9 @@ jobs:
             echo "The scheduled run stays green while that pull request is open."
             echo "Resolve the markers on \`${SYNC_BRANCH}\`, then merge the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "Conflict pull request is the standing signal for this sync."
+          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${{ steps.drift.outputs.default_branch }}&state=open" --jq '.[0].html_url // empty')
+          if [ -z "${OPEN_PR}" ]; then
+            echo "::warning title=Conflict pull request missing::The sync branch was kept or pushed, but no open pull request targets the default branch."
+            exit 0
+          fi
+          echo "Conflict pull request is the standing signal for this sync: ${OPEN_PR}"
