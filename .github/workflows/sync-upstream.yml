@@ -6,6 +6,7 @@
 # Landing strategy:
 #   - schedule (+ clean merge): push directly to the default branch
 #     (set-and-forget; keeps the fork current)
+#   - conflict: open or update one pull request and leave the run green
 #   - workflow_dispatch mode=pull_request: open/update a sync PR
 #   - workflow_dispatch mode=push_to_main: push directly when clean
 #
@@ -39,13 +40,14 @@ on:
           - pull_request
         default: push_to_main
       force_pr_on_conflict:
-        description: "Open a conflict-marker PR when merge fails (for manual resolution)"
+        description: "Kept for existing dispatch callers. A conflict always opens or updates one pull request."
         type: boolean
         default: false
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 concurrency:
   group: sync-upstream
@@ -90,6 +92,9 @@ jobs:
             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
             git fetch --no-tags origin "${{ github.event.repository.default_branch }}"
           git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH}" \
+            git fetch --no-tags origin "${SYNC_BRANCH}" || true
 
       - name: Measure drift
         id: drift
@@ -113,6 +118,29 @@ jobs:
         if: steps.drift.outputs.behind != '0'
         run: |
           DEFAULT_BRANCH="${{ steps.drift.outputs.default_branch }}"
+          # A maintainer may already have pushed a resolution to the open
+          # conflict branch. Rebuilding from the default branch would erase it.
+          if git rev-parse --verify --quiet "origin/${SYNC_BRANCH}" >/dev/null; then
+            # Upstream commits on the sync branch keep their original authors.
+            # Only commits that are on neither main nor upstream are resolution work.
+            EXTRA=$(git rev-list "origin/${SYNC_BRANCH}" --not "origin/${DEFAULT_BRANCH}" "upstream/${UPSTREAM_BRANCH}")
+            HUMAN=""
+            if [ -n "${EXTRA}" ]; then
+              HUMAN=$(git log --no-walk --format='%an' ${EXTRA} | grep -vxF 'github-actions[bot]' || true)
+            fi
+            if [ -n "${HUMAN}" ]; then
+              echo "kept=true" >> "$GITHUB_OUTPUT"
+              echo "clean=false" >> "$GITHUB_OUTPUT"
+              echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
+              if git grep -q '^<<<<<<< ' "origin/${SYNC_BRANCH}"; then
+                echo "resolved=false" >> "$GITHUB_OUTPUT"
+              else
+                echo "resolved=true" >> "$GITHUB_OUTPUT"
+              fi
+              echo "Keeping ${SYNC_BRANCH}; it has commits that are not from the sync bot."
+              exit 0
+            fi
+          fi
           git checkout -B "${SYNC_BRANCH}" "origin/${DEFAULT_BRANCH}"
 
           set +e
@@ -129,17 +157,56 @@ jobs:
           else
             echo "clean=false" >> "$GITHUB_OUTPUT"
             echo "Merge has conflicts."
-            if [ "${{ github.event_name == 'workflow_dispatch' && inputs.force_pr_on_conflict }}" = "true" ]; then
-              # Leave conflict markers in the working tree and commit so a human
-              # can resolve them in the PR UI / locally.
-              git add -A
-              git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts — needs manual resolution)" || \
-                git commit -am "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts — needs manual resolution)"
-              echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
-            else
-              git merge --abort
-              echo "conflict_pr=false" >> "$GITHUB_OUTPUT"
-            fi
+            # Leave conflict markers in the working tree and commit so a human
+            # can resolve them in the PR UI / locally. One open PR is the signal;
+            # the scheduled run stays green so a standing conflict does not mail
+            # on every fire. Binary and modify/delete conflicts have no markers;
+            # staging the worktree would record one side as resolved.
+            while IFS= read -r path; do
+              [ -z "${path}" ] && continue
+              if [ -f "${path}" ] && grep -q '^<<<<<<< ' "${path}"; then
+                continue
+              fi
+              # Modify/delete leaves one side in the tree and no markers.
+              # Write both sides into the file so git add cannot pick one.
+              if [ -f "${path}" ]; then
+                tmp=$(mktemp)
+                {
+                  echo "<<<<<<< fork"
+                  cat "${path}"
+                  # A missing trailing newline would glue the separator to the last line.
+                  if [ -s "${path}" ] && [ "$(tail -c 1 "${path}" | wc -l)" -eq 0 ]; then
+                    echo
+                  fi
+                  echo "======="
+                  echo "deleted on the other side"
+                  echo ">>>>>>> upstream"
+                } > "${tmp}"
+                mv "${tmp}" "${path}"
+                continue
+              fi
+              if git cat-file -e "upstream/${UPSTREAM_BRANCH}:${path}" 2>/dev/null; then
+                tmp=$(mktemp)
+                {
+                  echo "<<<<<<< fork"
+                  echo "deleted on the fork"
+                  echo "======="
+                  git show "upstream/${UPSTREAM_BRANCH}:${path}"
+                } > "${tmp}"
+                if [ -s "${tmp}" ] && [ "$(tail -c 1 "${tmp}" | wc -l)" -eq 0 ]; then
+                  echo >> "${tmp}"
+                fi
+                echo ">>>>>>> upstream" >> "${tmp}"
+                mv "${tmp}" "${path}"
+                continue
+              fi
+              echo "::error title=Unmarked conflict::${path} conflicted without conflict markers. Resolve it by hand."
+              exit 1
+            done < <(git diff --name-only --diff-filter=U)
+            git add -A
+            git commit --no-edit -m "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)" || \
+              git commit -am "WIP: sync upstream/${UPSTREAM_BRANCH} (conflicts, needs manual resolution)"
+            echo "conflict_pr=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Warn when sync token missing and workflows changed
@@ -165,7 +232,7 @@ jobs:
 
       - name: Push sync branch
         id: push
-        if: steps.drift.outputs.behind != '0' && (steps.merge.outputs.clean == 'true' || steps.merge.outputs.conflict_pr == 'true')
+        if: steps.drift.outputs.behind != '0' && steps.merge.outputs.kept != 'true' && (steps.merge.outputs.clean == 'true' || steps.merge.outputs.conflict_pr == 'true')
         env:
           SYNC_PUSH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN }}
           CHECKOUT_TOKEN: ${{ github.token }}
@@ -274,6 +341,11 @@ jobs:
           if [ "${PUSH_STATUS}" -eq 0 ]; then
             echo "pushed_main=true" >> "$GITHUB_OUTPUT"
             echo "Pushed clean upstream merge directly to origin/${DEFAULT_BRANCH}."
+            STALE=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].number // empty')
+            if [ -n "${STALE}" ]; then
+              gh api -X PATCH "repos/${GITHUB_REPOSITORY}/pulls/${STALE}" -f state=closed >/dev/null
+              echo "Closed stale conflict pull request #${STALE}."
+            fi
             {
               echo "## Upstream sync landed on \`${DEFAULT_BRANCH}\`"
               echo ""
@@ -297,7 +369,7 @@ jobs:
         id: pr
         if: >
           steps.drift.outputs.behind != '0'
-          && steps.push.outputs.pushed == 'true'
+          && (steps.push.outputs.pushed == 'true' || steps.merge.outputs.kept == 'true')
           && steps.push_main.outcome != 'success'
           && (
             (github.event_name == 'workflow_dispatch' && inputs.mode == 'pull_request')
@@ -309,6 +381,7 @@ jobs:
           UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
           DEFAULT_BRANCH: ${{ steps.drift.outputs.default_branch }}
           CLEAN: ${{ steps.merge.outputs.clean }}
+          RESOLVED: ${{ steps.merge.outputs.resolved }}
           # Fine-grained sync PATs often lack pull-requests write and can
           # return empty `gh pr list` results (exit 0). Use the workflow
           # GITHUB_TOKEN for all PR list/create/edit operations.
@@ -330,6 +403,21 @@ jobs:
           Fork-local commits are preserved (merge, not reset).
 
           Merge this PR to update \`${DEFAULT_BRANCH}\`.
+          EOF
+          )
+          elif [ "${RESOLVED}" = "true" ]; then
+            BODY=$(cat <<EOF
+          ## Upstream sync — resolution is on this branch
+
+          A maintainer resolved the conflict on [\`${SYNC_BRANCH}\`](https://github.com/${GITHUB_REPOSITORY}/tree/${SYNC_BRANCH}).
+
+          | | |
+          |---|---|
+          | Behind upstream | ${BEHIND} commit(s) |
+          | Ahead of upstream (fork-only) | ${AHEAD} commit(s) |
+          | Merge | resolution kept |
+
+          Merge this pull request to update \`${DEFAULT_BRANCH}\`. The next sync keeps this branch while those resolution commits remain.
           EOF
           )
           else
@@ -363,7 +451,7 @@ jobs:
 
           # Prefer REST over gh's GraphQL helpers — some fork/token combos
           # can list pulls but still 403 on updatePullRequest/createPullRequest.
-          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&state=open" --jq '.[0].number // empty')
+          EXISTING=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].number // empty')
 
           set +e
           if [ -n "${EXISTING}" ]; then
@@ -390,51 +478,96 @@ jobs:
             exit 0
           fi
 
-          # Branch is already on the remote; don't fail the whole sync when
-          # this fork's tokens cannot mutate pull requests.
-          {
-            echo "## Sync branch pushed; PR create/update blocked"
-            echo ""
-            echo "\`origin/${SYNC_BRANCH}\` was updated, but opening/editing the"
-            echo "sync PR failed with this token:"
-            echo ""
-            echo '```'
+          # A create can succeed and still leave gh with a non-zero status.
+          # If the pull request is open, the conflict signal is already there.
+          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${DEFAULT_BRANCH}&state=open" --jq '.[0].html_url // empty')
+          if [ -n "${OPEN_PR}" ]; then
+            echo "Conflict pull request is open: ${OPEN_PR}"
+            exit 0
+          fi
+
+          # Issues are disabled on this fork. Do not fail the run when the
+          # pull request call failed and issues cannot be opened either.
+          REPO_HAS_ISSUES=$(gh api "repos/${GITHUB_REPOSITORY}" --jq .has_issues) || REPO_HAS_ISSUES="unknown"
+          if [ "${REPO_HAS_ISSUES}" = "false" ]; then
+            echo "::warning title=Conflict pull request not opened::${SYNC_BRANCH} was pushed, but the pull request call failed and issues are disabled."
             printf '%s\n' "${RESP}"
-            echo '```'
+            exit 0
+          fi
+
+          ISSUE_TITLE="Upstream sync blocked"
+          ISSUE_BODY=$(cat <<EOF
+          Sync of \`${UPSTREAM_REPO}@${UPSTREAM_BRANCH}\` (\`${UPSTREAM_SHA}\`) needs attention.
+
+          - Behind upstream: ${BEHIND} commit(s)
+          - Ahead of upstream: ${AHEAD} commit(s)
+          - Merge clean: ${CLEAN}
+          - Branch: \`${SYNC_BRANCH}\`
+
+          Pull request create/update failed:
+          \`\`\`
+          ${RESP}
+          \`\`\`
+
+          Resolve \`${SYNC_BRANCH}\` and merge it into \`${DEFAULT_BRANCH}\`.
+          EOF
+          )
+          ISSUE_BODY=$(printf '%s\n' "${ISSUE_BODY}" | sed -E 's/^[[:space:]]{2}//')
+          # Collect every page before taking one match. Piping gh into head
+          # closes the pipe early, and the default Actions shell uses pipefail.
+          ISSUE_MATCHES=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=open&per_page=100" --jq ".[] | select(.pull_request == null and .title == \"${ISSUE_TITLE}\") | .number")
+          ISSUE=${ISSUE_MATCHES%%$'\n'*}
+          set +e
+          if [ -n "${ISSUE}" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/${ISSUE}" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" >/dev/null
+            ISSUE_STATUS=$?
+            echo "Updated issue #${ISSUE}."
+          else
+            ISSUE_URL=$(gh api -X POST "repos/${GITHUB_REPOSITORY}/issues" -f title="${ISSUE_TITLE}" -f body="${ISSUE_BODY}" --jq .html_url)
+            ISSUE_STATUS=$?
+            echo "Opened ${ISSUE_URL}."
+          fi
+          set -e
+          if [ "${ISSUE_STATUS}" -ne 0 ]; then
+            echo "::warning title=Conflict issue not updated::The pull request call failed and the issue fallback also failed."
+            exit 0
+          fi
+          {
+            echo "## Sync branch pushed; pull request blocked, issue updated"
             echo ""
-            echo "Open or refresh the PR manually, or re-run with"
-            echo "\`mode=push_to_main\` (the scheduled path) to land on \`${DEFAULT_BRANCH}\`."
+            echo "\`origin/${SYNC_BRANCH}\` was updated. GitHub Actions could not open the pull request, so the workflow updated one issue instead."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::warning title=PR create/update blocked::Sync branch pushed, but PR mutation failed. Use mode=push_to_main or open the PR manually."
           exit 0
 
-      - name: Fail clearly when merge conflicts (no conflict PR)
+      - name: Report the conflict pull request
         if: >
           steps.drift.outputs.behind != '0'
           && steps.merge.outputs.clean == 'false'
-          && steps.merge.outputs.conflict_pr != 'true'
+          && steps.merge.outputs.conflict_pr == 'true'
         env:
           BEHIND: ${{ steps.drift.outputs.behind }}
           UPSTREAM_SHA: ${{ steps.drift.outputs.upstream_sha }}
-          DEFAULT_BRANCH: ${{ steps.drift.outputs.default_branch }}
         run: |
           {
-            echo "## Upstream sync blocked by merge conflicts"
+            echo "## Upstream sync opened a conflict pull request"
             echo ""
             echo "- Behind upstream: **${BEHIND}** commit(s)"
             echo "- Upstream tip: \`${UPSTREAM_SHA}\`"
-            echo "- Upstream: https://github.com/${UPSTREAM_REPO}/tree/${UPSTREAM_BRANCH}"
+            echo "- Branch: \`${SYNC_BRANCH}\`"
             echo ""
-            echo "Resolve locally:"
-            echo ""
-            echo '```bash'
-            echo "git fetch https://github.com/${UPSTREAM_REPO}.git ${UPSTREAM_BRANCH}:refs/remotes/upstream/${UPSTREAM_BRANCH}"
-            echo "git checkout ${DEFAULT_BRANCH}"
-            echo "git merge upstream/${UPSTREAM_BRANCH}"
-            echo "# fix conflicts, commit, push"
-            echo '```'
-            echo ""
-            echo "Or re-run **Sync upstream** with \`force_pr_on_conflict=true\` to open a WIP PR containing conflict markers."
+            echo "The scheduled run stays green while that pull request is open."
+            echo "Resolve the markers on \`${SYNC_BRANCH}\`, then merge the pull request."
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "::error title=Upstream sync conflicts::Fork is ${BEHIND} commit(s) behind upstream/${UPSTREAM_BRANCH} (${UPSTREAM_SHA}) and the merge has conflicts. See the job summary for resolve steps."
-          exit 1
+          set +e
+          OPEN_PR=$(gh api "repos/${GITHUB_REPOSITORY}/pulls?head=${GITHUB_REPOSITORY_OWNER}:${SYNC_BRANCH}&base=${{ steps.drift.outputs.default_branch }}&state=open" --jq '.[0].html_url // empty')
+          lookup_status=$?
+          set -e
+          if [ "${lookup_status}" -ne 0 ]; then
+            echo "::warning title=Conflict pull request check failed::The sync branch may have an open pull request, but GitHub could not be queried."
+            exit 0
+          fi
+          if [ -z "${OPEN_PR}" ]; then
+            echo "::warning title=Conflict pull request missing::The sync branch was kept or pushed, but no open pull request targets the default branch."
+            exit 0
+          fi
+          echo "Conflict pull request is the standing signal for this sync: ${OPEN_PR}"
